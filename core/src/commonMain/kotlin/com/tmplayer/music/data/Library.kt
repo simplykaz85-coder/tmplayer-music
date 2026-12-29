@@ -55,6 +55,7 @@ object Library {
     private val gate = Mutex()
 
     private lateinit var dir: File
+    private lateinit var syncStore: KeyValues
     private lateinit var index: LibraryIndex
     lateinit var scanner: LibraryScanner
         private set
@@ -147,6 +148,7 @@ object Library {
             started = true
         }
         choices = LibraryChoices(store)
+        syncStore = store
         dir = folder.apply { mkdirs() }
         // The opt in lyrics lookup: off until the user turns it on; its answers live beside the library.
         com.tmplayer.music.lyrics.LyricsOnline.apply {
@@ -178,7 +180,10 @@ object Library {
         scope.launch { Td.chatPhotoChanged.collect { chatPhotos.changed(it) } }
         scope.launch {
             Td.auth.map { it is AuthState.Ready }.distinctUntilChanged().collect { signedIn ->
-                if (signedIn) onSignedIn() else _ready.value = false
+                if (signedIn) onSignedIn() else {
+                    PlaylistSync.detach()
+                    _ready.value = false
+                }
             }
         }
         // A policy that allows more (Wi-Fi came, the app came back, the user said yes) starts the reader.
@@ -194,6 +199,7 @@ object Library {
 
     /** Whether one of the app's screens is on screen; leaving saves the data used count. */
     fun setForeground(on: Boolean) {
+        if (on && !foreground.value) PlaylistSync.request()
         foreground.value = on
         if (!on) choices.flush()
     }
@@ -422,6 +428,7 @@ object Library {
 
     /** Wipes the library before a log out, so nothing of this account stays on the device. */
     suspend fun wipe() = gate.withLock {
+        PlaylistSync.detach()
         Logger.i(TAG, "wiping the library")
         // Nothing of the account stays kept offline either: the queue stops and the files go.
         OfflineDownloads.purgeAll()
@@ -446,6 +453,7 @@ object Library {
             val stored = runCatching { file.readText().trim().toLongOrNull() }.getOrNull()
             if (stored != null && stored != me) wipe()
             runCatching { file.writeText(me.toString()) }
+            if (me > 0) PlaylistSync.attach(me, index, syncStore, dir, scope)
         }
         _ready.value = true
         _changes.value++

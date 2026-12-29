@@ -91,6 +91,8 @@ The app is in early testing. What is built:
   track, and sharing a line or the whole lyrics as text.
 - **Playlists to and from other apps:** export a playlist as M3U8, import one by matching titles to
   your library, and back up or restore favourites, playlists, play counts and chosen chats in one file.
+- **[Playlist sync in this fork](docs/PLAYLIST-SYNC.md)** lets Android and desktop share playlists
+  and favourites through an optional private channel in your own Telegram account.
 - **Android Auto and a home screen widget:** browse recent, favourites, playlists, albums, artists and
   your chats in the car; the widget shows the cover and the play, previous and next buttons. Nothing
   starts playing by itself when a car connects.

@@ -3,6 +3,8 @@
 // desktop's own switch (close to the tray). Haptics are not here: a computer has none.
 package com.tmplayer.music.desktop.ui.library
 
+import com.tmplayer.music.data.PlaylistSync
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -77,6 +79,21 @@ fun SettingsScreen(onManageChats: () -> Unit, onLogOut: () -> Unit) {
         KeptOfflineSection()
         LyricsSection()
         BackupSection()
+        SettingsSection(L.syncSection) {
+            val sync by PlaylistSync.status.collectAsState()
+            SwitchLine(L.syncTitle, L.syncDetail, sync.enabled, PlaylistSync::enable)
+            if (sync.phase != PlaylistSync.Phase.Off) {
+                SettingsHint(PlaylistSync.label(sync.phase))
+                if (sync.phase != PlaylistSync.Phase.Working && sync.enabled) {
+                    Row(Modifier.padding(horizontal = 16.dp)) {
+                        TextButton(onClick = PlaylistSync::request) { Text(L.syncNow) }
+                        if (sync.phase == PlaylistSync.Phase.Create) {
+                            TextButton(onClick = PlaylistSync::createChannel) { Text(L.syncCreate) }
+                        }
+                    }
+                }
+            }
+        }
         AboutSection()
         SupportSection()
         AccountSection(onManageChats, onLogOut)

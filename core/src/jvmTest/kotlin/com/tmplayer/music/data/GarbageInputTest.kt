@@ -34,6 +34,15 @@ import kotlin.random.Random
  * adds its lines here.
  */
 class GarbageInputTest {
+    @Test
+    fun damagedPlaylistSyncDocuments() {
+        val good = com.tmplayer.music.library.SyncSnapshot(1, 12, 0, com.tmplayer.music.library.PlaylistReplica()).pack()
+        for (size in 0 until good.size) assertNull(com.tmplayer.music.library.SyncSnapshot.unpack(good.copyOf(size), 12))
+        repeat(64) { assertNull(com.tmplayer.music.library.SyncSnapshot.unpack(Random.nextBytes(it * 15), 12)) }
+        assertNull(com.tmplayer.music.library.SyncSnapshot.parse("""{"version":[]}""", 12))
+        assertNull(com.tmplayer.music.library.SyncSnapshot.unpack(ByteArray(4 * 1024 * 1024 + 1), 12))
+    }
+
 
     /** Runs both tag reader entry points; either throwing fails the test with the input's name. */
     private fun tagReader(name: String, bytes: ByteArray, sizeBytes: Long = bytes.size.toLong(), tail: ByteArray? = null) {

@@ -773,6 +773,115 @@ class LibraryIndex private constructor(
         query("SELECT $ARTIST_COLUMNS FROM artists WHERE artist_key = ? LIMIT 1", key, map = ::readArtist).firstOrNull()
     }
 
+    // The local projection and the merge baseline commit together. Network calls never hold the index lock.
+    internal val playlistEdits = kotlinx.coroutines.flow.MutableStateFlow(0L)
+
+    // Signal once after a successful local edit, never on a scan, remote projection or rollback.
+    private suspend fun <T> editMusic(block: () -> T): T = io {
+        val before = revision
+        block().also { if (before != revision) playlistEdits.value++ }
+    }
+
+    private fun syncTables(owner: Long) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS playlist_sync(owner INTEGER PRIMARY KEY, room INTEGER NOT NULL, state TEXT NOT NULL, pending INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS playlist_identity(local_id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE)")
+        if (owner <= 0L || count("SELECT COUNT(*) FROM playlist_sync WHERE owner<>?", owner) != 0) throw SyncDamaged()
+    }
+
+    internal suspend fun syncHead(owner: Long): Pair<Long, Long> = io {
+        syncTables(owner)
+        query("SELECT room,state FROM playlist_sync WHERE owner=?", owner) {
+            val state = SyncSnapshot.parse(it.getText(1), owner) ?: throw SyncDamaged()
+            it.getLong(0) to state.through
+        }.singleOrNull() ?: (0L to 0L)
+    }
+
+    private fun syncIds(): MutableMap<String, Long> {
+        exec("DELETE FROM playlist_identity WHERE local_id NOT IN (SELECT playlist_id FROM playlists)")
+        val ids = query("SELECT uid,local_id FROM playlist_identity") { text(it, 0) to it.getLong(1) }.toMap().toMutableMap()
+        for (id in query("SELECT playlist_id FROM playlists WHERE playlist_id NOT IN (SELECT local_id FROM playlist_identity)") { it.getLong(0) }) {
+            val uid = java.util.UUID.randomUUID().toString()
+            exec("INSERT INTO playlist_identity VALUES(?,?)", id, uid)
+            ids[uid] = id
+        }
+        return ids
+    }
+
+    private fun currentMusic(ids: Map<String, Long>): LocalMusic {
+        val hearts = query("SELECT chat_id,message_id,song_key,added_sec FROM favourites") {
+            SyncRef(it.getLong(0), it.getLong(1), text(it, 2), it.getLong(3))
+        }.associateBy { it.id }
+        if (count("SELECT COUNT(*) FROM playlist_items") > Backup.MAX_TOTAL_ITEMS) throw SyncLimit()
+        val byId = ids.entries.associate { it.value to it.key }
+        val lists = query("SELECT playlist_id,name,created_sec FROM playlists") {
+            Triple(it.getLong(0), text(it, 1), it.getLong(2))
+        }.associate { (id, name, created) ->
+            val items = query("SELECT chat_id,message_id,song_key FROM playlist_items WHERE playlist_id=? ORDER BY position,item_id", id) {
+                SyncRef(it.getLong(0), it.getLong(1), text(it, 2), 0)
+            }
+            if (items.distinctBy { it.id }.size != items.size) throw SyncDamaged()
+            byId.getValue(id) to LocalList(name, created, items)
+        }
+        return LocalMusic(hearts, lists)
+    }
+
+    private fun projectMusic(before: LocalMusic, after: LocalMusic, ids: Map<String, Long>) {
+        if (after.lists.values.sumOf { it.items.size } > Backup.MAX_TOTAL_ITEMS) throw SyncLimit()
+        for ((key, ref) in before.hearts) if (key !in after.hearts) {
+            exec("DELETE FROM favourites WHERE chat_id=? AND message_id=?", ref.chat, ref.message)
+        }
+        for ((key, r) in after.hearts) if (before.hearts[key] != r) {
+            exec("INSERT OR REPLACE INTO favourites(chat_id,message_id,song_key,base_key,added_sec) VALUES(?,?,?,?,?)",
+                r.chat, r.message, r.key, baseOfSongKey(r.key), r.added)
+        }
+        for ((key, id) in ids) if (key !in after.lists) {
+            exec("DELETE FROM playlist_items WHERE playlist_id=?", id)
+            exec("DELETE FROM playlists WHERE playlist_id=?", id)
+            exec("DELETE FROM playlist_identity WHERE local_id=?", id)
+        }
+        for ((uid, list) in after.lists) {
+            val old = before.lists[uid]
+            if (list == old) continue
+            val id = ids[uid] ?: insertPlaylist(list.name, list.created).also {
+                if (it < 0) throw SyncLimit()
+                exec("INSERT INTO playlist_identity VALUES(?,?)", it, uid)
+            }
+            exec("UPDATE playlists SET name=?, updated_sec=? WHERE playlist_id=?", list.name, nowSec(), id)
+            if (old?.items == list.items) continue
+            exec("DELETE FROM playlist_items WHERE playlist_id=?", id)
+            list.items.forEachIndexed { pos, r ->
+                exec("INSERT INTO playlist_items(playlist_id,position,chat_id,message_id,song_key,base_key) VALUES(?,?,?,?,?,?)",
+                    id, pos, r.chat, r.message, r.key, baseOfSongKey(r.key))
+            }
+        }
+    }
+
+    internal data class Exchange(val upload: SyncSnapshot?, val changed: Boolean)
+
+    internal suspend fun exchange(owner: Long, room: Long, head: Long, remote: PlaylistReplica?): Exchange = io {
+        syncTables(owner)
+        tx {
+            val previous = query("SELECT room,state,pending FROM playlist_sync WHERE owner=?", owner) {
+                if (it.getLong(0) != room) throw SyncDamaged()
+                val saved = SyncSnapshot.parse(it.getText(1), owner) ?: throw SyncDamaged()
+                saved to (it.getLong(2) != 0L)
+            }.singleOrNull()
+            val base = previous?.first?.music ?: PlaylistReplica()
+            if (head < (previous?.first?.through ?: 0L)) throw SyncDamaged()
+            val ids = syncIds()
+            val before = currentMusic(ids)
+            val mine = base.capture(before)
+            val merged = if (remote != null) mine.merge(remote) else mine
+            val pending = if (remote == null) previous?.second == true || mine != base else merged != remote
+            val next = SyncSnapshot(1, owner, head, merged)
+            val text = next.text()
+            val after = merged.local()
+            if (before != after) projectMusic(before, after, ids)
+            exec("INSERT OR REPLACE INTO playlist_sync VALUES(?,?,?,?)", owner, room, text, pending)
+            Exchange(next.takeIf { pending }, before != after)
+        }
+    }
+
     // Favourites
 
     /**
@@ -781,8 +890,8 @@ class LibraryIndex private constructor(
      * that now resolves to this song, including one made before two songs became one. Returns
      * false only when the song cannot be stored (a blank key, or [MAX_FAVOURITES] reached).
      */
-    suspend fun setFavourite(song: Song, on: Boolean): Boolean = io {
-        if (song.groupKey.isEmpty()) return@io false
+    suspend fun setFavourite(song: Song, on: Boolean): Boolean = editMusic {
+        if (song.groupKey.isEmpty()) return@editMusic false
         tx {
             val rows = refsOf("favourites", "r.rowid", song.groupKey) { it.getLong(0) }
             if (!on) {
@@ -1001,7 +1110,7 @@ class LibraryIndex private constructor(
      * Creates an empty playlist and returns its id. The name is trimmed, a blank one becomes
      * "Playlist" and a long one is cut to 200 characters. Returns -1 when [MAX_PLAYLISTS] exist.
      */
-    suspend fun createPlaylist(name: String): Long = io { tx { insertPlaylist(name) } }
+    suspend fun createPlaylist(name: String): Long = editMusic { tx { insertPlaylist(name) } }
 
     private fun insertPlaylist(name: String, createdSec: Long = nowSec(), updatedSec: Long = createdSec): Long {
         if (count("SELECT COUNT(*) FROM playlists") >= MAX_PLAYLISTS) return -1L
@@ -1013,7 +1122,7 @@ class LibraryIndex private constructor(
      * Creates a playlist holding [songs] in order, or nothing: both steps are one transaction, so a
      * failure part way leaves no empty playlist behind. Returns the id, or -1 when [MAX_PLAYLISTS] exist.
      */
-    suspend fun createPlaylistWith(name: String, songs: List<Song>): Long = io {
+    suspend fun createPlaylistWith(name: String, songs: List<Song>): Long = editMusic {
         tx {
             val id = insertPlaylist(name)
             if (id >= 0) appendSongs(id, songs)
@@ -1022,12 +1131,12 @@ class LibraryIndex private constructor(
     }
 
     /** Renames a playlist, with the same rules as [createPlaylist]; an unknown id is ignored. */
-    suspend fun renamePlaylist(id: Long, name: String) = io {
+    suspend fun renamePlaylist(id: Long, name: String) = editMusic {
         exec("UPDATE playlists SET name = ?, updated_sec = ? WHERE playlist_id = ?", playlistName(name), nowSec(), id)
     }
 
     /** Deletes a playlist and its entries; the songs themselves stay in the library. */
-    suspend fun deletePlaylist(id: Long) = io {
+    suspend fun deletePlaylist(id: Long) = editMusic {
         tx {
             exec("DELETE FROM playlist_items WHERE playlist_id = ?", id)
             exec("DELETE FROM playlists WHERE playlist_id = ?", id)
@@ -1039,7 +1148,7 @@ class LibraryIndex private constructor(
      * resolves to) and repeats within [songs]. Each entry stores the song's current default file.
      * Stops at [MAX_PLAYLIST_ITEMS] entries. Returns how many were added; 0 for an unknown id.
      */
-    suspend fun addToPlaylist(id: Long, songs: List<Song>): Int = io { tx { appendSongs(id, songs) } }
+    suspend fun addToPlaylist(id: Long, songs: List<Song>): Int = editMusic { tx { appendSongs(id, songs) } }
 
     private fun appendSongs(id: Long, songs: List<Song>): Int {
         if (count("SELECT COUNT(*) FROM playlists WHERE playlist_id = ?", id) == 0) return 0
@@ -1068,7 +1177,7 @@ class LibraryIndex private constructor(
      * not hidden entries). Any hidden entry for the same song goes too, so it cannot reappear.
      * An out of range position is ignored.
      */
-    suspend fun removeFromPlaylist(id: Long, position: Int) = io {
+    suspend fun removeFromPlaylist(id: Long, position: Int) = editMusic {
         tx {
             val all = playlistEntries(id)
             val target = visibleEntries(all).getOrNull(position) ?: return@tx
@@ -1083,8 +1192,8 @@ class LibraryIndex private constructor(
      * Moves the song at [from] to [to], both positions in [playlistSongs]. Hidden entries keep
      * their place relative to their neighbours. Out of range positions are ignored.
      */
-    suspend fun movePlaylistItem(id: Long, from: Int, to: Int) = io {
-        if (from == to) return@io
+    suspend fun movePlaylistItem(id: Long, from: Int, to: Int) = editMusic {
+        if (from == to) return@editMusic
         tx {
             val all = playlistEntries(id)
             val visible = visibleEntries(all)
@@ -1211,6 +1320,7 @@ class LibraryIndex private constructor(
         try {
             val summary = applyBackup(data, replace)
             db.execSQL(if (commit) "COMMIT" else "ROLLBACK")
+            if (commit) playlistEdits.value++
             summary
         } catch (e: Throwable) {
             runCatching { db.execSQL("ROLLBACK") }

@@ -780,6 +780,23 @@
     "star_github": "Star on GitHub",
     "title": "Support TMPlayer Music"
   },
+  "sync": {
+    "create": "Create private channel",
+    "current": "Up to date",
+    "damaged": "Could not read the sync data. Check both app versions and try again.",
+    "detail": "Share playlist names, track order and favourites through a private Telegram channel. Changes and deletions apply on all connected devices. Audio, queue and listening positions stay local.",
+    "failed": "Sync failed. Check your connection and try again. You can send logs from Settings.",
+    "limit": "Library too large to sync. Reduce the size of your playlists and try again.",
+    "missing": "No sync channel found. Create it once on one device, then choose Sync now on the other. The channel will be muted and archived.",
+    "now": "Sync now",
+    "section": "Telegram sync",
+    "space": "Not enough space. Free at least 12 MB and try again.",
+    "title": "Sync playlists and favourites",
+    "unsafe": "Check the sync channel. It must be private, owned by you and have no other subscribers or auto-delete.",
+    "waiting": "Waiting for Telegram",
+    "working": "Syncing playlists and favourites..."
+  },
+
   "tab": {
     "albums": "Albums",
     "artists": "Artists",

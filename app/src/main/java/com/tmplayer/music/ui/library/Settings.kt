@@ -1,5 +1,7 @@
 package com.tmplayer.music.ui.library
 
+import com.tmplayer.music.data.PlaylistSync
+
 import com.tmplayer.music.ui.tv.tvAutoFocus
 import com.tmplayer.music.ui.tv.tvFocusRing
 import com.tmplayer.music.ui.tv.tvFocusRing
@@ -80,6 +82,20 @@ fun SettingsScreen(onManageChats: () -> Unit = {}) {
         LibrarySection(onManageChats)
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         BackupSection()
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        val sync by PlaylistSync.status.collectAsStateWithLifecycle()
+        SwitchLine(L.syncTitle, L.syncDetail, sync.enabled, PlaylistSync::enable)
+        if (sync.phase != PlaylistSync.Phase.Off) {
+            Line(PlaylistSync.label(sync.phase))
+            if (sync.phase != PlaylistSync.Phase.Working && sync.enabled) {
+                Row(Modifier.padding(horizontal = 16.dp)) {
+                    TextButton(onClick = PlaylistSync::request) { Text(L.syncNow) }
+                    if (sync.phase == PlaylistSync.Phase.Create) {
+                        TextButton(onClick = PlaylistSync::createChannel) { Text(L.syncCreate) }
+                    }
+                }
+            }
+        }
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         Section(L.settingsStorage)
         Line(L.settingsCacheUsed(if (used < 0) "…" else Format.size(used).ifEmpty { L.settingsNothing }))
